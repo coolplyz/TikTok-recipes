@@ -5,6 +5,41 @@ import { buildPrompt } from "./prompt_ger.js";
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 const notion = new Client({ auth: process.env.NOTION_TOKEN });
 
+const BROWSER_HEADERS = {
+  "User-Agent":
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+  "Accept-Language": "en-US,en;q=0.9",
+};
+
+// TikTok's oEmbed no longer returns `title` (the caption), so fall back to
+// reading the caption from the video page's embedded JSON.
+export async function fetchCaption(videoUrl) {
+  try {
+    const oembedRes = await fetch(
+      `https://www.tiktok.com/oembed?url=${encodeURIComponent(videoUrl)}`
+    );
+    const oembed = await oembedRes.json();
+    if (oembed.title) return oembed.title;
+    console.log("oEmbed returned no title:", oembedRes.status, JSON.stringify(oembed).slice(0, 300));
+  } catch (e) {
+    console.log("oEmbed failed:", e.message);
+  }
+
+  const pageRes = await fetch(videoUrl, { headers: BROWSER_HEADERS });
+  const html = await pageRes.text();
+  const match = html.match(
+    /<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/
+  );
+  if (!match) {
+    console.log("Video page has no rehydration data:", pageRes.status, html.length);
+    return "";
+  }
+  const data = JSON.parse(match[1]);
+  return (
+    data.__DEFAULT_SCOPE__?.["webapp.video-detail"]?.itemInfo?.itemStruct?.desc || ""
+  );
+}
+
 export default async function handler(req, res) {
   if (req.method !== "POST") {
     return res.status(405).json({ message: "❌ Method not allowed" });
@@ -28,17 +63,14 @@ export default async function handler(req, res) {
     resolvedUrl = `${urlObj.origin}${urlObj.pathname}`;
 
     // 2. Fetch TikTok caption
-    const oembedRes = await fetch(
-      `https://www.tiktok.com/oembed?url=${encodeURIComponent(resolvedUrl)}`
-    );
-    const oembed = await oembedRes.json();
-    const caption = oembed.title || "";
+    const caption = await fetchCaption(resolvedUrl);
+    console.log("Resolved URL:", resolvedUrl, "| Caption:", caption);
 
     // 3. Validate caption
     const cleanCaption = caption.replace(/#\w+/g, "").trim();
     if (!cleanCaption) {
       return res.status(400).json({
-        message: "❌ Caption contains no recipe information",
+        message: `❌ Caption contains no recipe information (URL: ${resolvedUrl}, caption length: ${caption.length})`,
       });
     }
 
